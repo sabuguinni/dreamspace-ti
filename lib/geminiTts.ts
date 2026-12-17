@@ -53,9 +53,28 @@ export function pcmParaWav(pcm: Buffer, sampleRate: number, channels = 1, bitsPe
 
 export const ehWav = (b: Buffer) => b.length >= 12 && b.subarray(0, 4).toString("latin1") === "RIFF" && b.subarray(8, 12).toString("latin1") === "WAVE";
 
-/** Converte o que a Gemini devolveu num WAV único: um WAV fica como está; PCM ganha UM cabeçalho. */
+/** Lê um WAV PCM e devolve o áudio cru; null se não for PCM 16 bits legível. Ignora chunks extra (LIST, etc.) antes e depois do «data». */
+export function lerWavPcm(b: Buffer): { pcm: Buffer; taxa: number; canais: number } | null {
+  if (!ehWav(b)) return null;
+  let taxa = 0, canais = 0, bits = 0, formato = 0, o = 12;
+  while (o + 8 <= b.length) {
+    const id = b.subarray(o, o + 4).toString("latin1"); const tam = b.readUInt32LE(o + 4);
+    if (id === "fmt " && o + 8 + 16 <= b.length) { formato = b.readUInt16LE(o + 8); canais = b.readUInt16LE(o + 10); taxa = b.readUInt32LE(o + 12); bits = b.readUInt16LE(o + 22); }
+    if (id === "data") {
+      const fim = tam === 0xffffffff || o + 8 + tam > b.length ? b.length : o + 8 + tam; // cabeçalho «em streaming» ou truncado: usa o que há
+      return formato === 1 && bits === 16 && taxa > 0 && canais > 0 ? { pcm: b.subarray(o + 8, fim), taxa, canais } : null;
+    }
+    o += 8 + tam + (tam % 2);
+  }
+  return null;
+}
+
+/** Converte o que a Gemini devolveu num WAV único e canónico: PCM ganha UM cabeçalho; um WAV (3.8) é reescrito com tamanhos certos e sem chunks extra. */
 export function paraWavUnico(bytes: Buffer, mime: string | undefined): Buffer {
-  if (ehWav(bytes) || /audio\/(x-)?wav|audio\/wave/i.test(mime ?? "")) return bytes;
+  if (ehWav(bytes) || /audio\/(x-)?wav|audio\/wave/i.test(mime ?? "")) {
+    const w = lerWavPcm(bytes);
+    return w ? pcmParaWav(Buffer.from(w.pcm), w.taxa, w.canais) : bytes; // formato inesperado: não mexer (nunca embrulhar um WAV)
+  }
   const taxa = (mime ?? "").match(/rate=(\d+)/i);
   const canais = (mime ?? "").match(/channels=(\d+)/i);
   return pcmParaWav(bytes, taxa ? parseInt(taxa[1], 10) : 24000, canais ? parseInt(canais[1], 10) : 1);

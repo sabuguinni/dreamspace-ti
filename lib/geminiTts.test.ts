@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { configTts, sintetizarFala, paraWavUnico, pcmParaWav, ehWav, ErroTts, mensagemTtsLegivel, TTS_MODELO_ACTUAL, TTS_MODELO_NOVO } from "./geminiTts.ts";
+import { lerWavPcm, configTts, sintetizarFala, paraWavUnico, pcmParaWav, ehWav, ErroTts, mensagemTtsLegivel, TTS_MODELO_ACTUAL, TTS_MODELO_NOVO } from "./geminiTts.ts";
 
 const pcm = Buffer.alloc(4800, 7);
 const b64 = (b: Buffer) => b.toString("base64");
@@ -68,4 +68,17 @@ test("regra da cobrança: nas rotas, o débito vem DEPOIS da síntese e nunca no
   assert.ok(cat > deb, "o ramo de erro vem depois do débito");
   assert.equal(src.slice(cat).includes("debit("), false, "o ramo de erro nunca debita");
   assert.match(src, /mensagemTtsLegivel\(e\)/);
+});
+
+test("WAV do 3.8 com chunk extra depois do «data» ou tamanho em streaming sai canónico (44 bytes de cabeçalho, tamanhos certos)", () => {
+  const base = pcmParaWav(pcm, 24000);
+  const extra = Buffer.concat([base, Buffer.from("LIST"), Buffer.from([4, 0, 0, 0]), Buffer.from("abcd")]);
+  extra.writeUInt32LE(extra.length - 8, 4);
+  const a = paraWavUnico(extra, "audio/wav");
+  assert.equal(a.length, 44 + pcm.length); assert.equal(a.readUInt32LE(40), pcm.length); assert.equal(a.readUInt32LE(4), a.length - 8);
+  const stream = Buffer.from(base); stream.writeUInt32LE(0xffffffff, 4); stream.writeUInt32LE(0xffffffff, 40);
+  const b = paraWavUnico(stream, "audio/wav");
+  assert.equal(b.length, 44 + pcm.length); assert.equal(b.readUInt32LE(40), pcm.length);
+  assert.equal(lerWavPcm(b)!.pcm.length, pcm.length);
+  assert.equal(paraWavUnico(Buffer.from("RIFFxxxxWAVEjunk"), "audio/wav").length, 16); // ilegível: devolve como está, sem segundo cabeçalho
 });
