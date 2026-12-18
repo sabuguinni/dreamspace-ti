@@ -314,10 +314,78 @@ function connectToGemini(socket, session) {
   })
 }
 
+// ─────────────────────────────────────────────────
+// Protecção mínima do proxy Gemini (15/12/2026): sem autenticação (lote seguinte), mas com teto de gasto.
+//  - duração máxima por ligação (por aplicação; não renovada pela retoma de sessão);
+//  - ligações simultâneas: máximo global e máximo por IP (por aplicação, com margem para grupos na mesma rede);
+//  - modelo: lista fixa no servidor (o cliente deixa de escolher).
+// Limites por ENV só para ensaio (GEMINI_PROXY_MAX_MS, _MAX_GLOBAL, _MAX_POR_IP).
+// ─────────────────────────────────────────────────
+const MODELOS_PERMITIDOS = [
+  'models/gemini-2.5-flash-native-audio-latest',
+  'models/gemini-2.5-flash-native-audio-preview-12-2025',
+]
+const MODELO_FIXO = MODELOS_PERMITIDOS.includes(process.env.GEMINI_LIVE_MODEL || '') ? process.env.GEMINI_LIVE_MODEL : MODELOS_PERMITIDOS[0]
+const numeroDeEnv = (nome, defeito) => { const n = Number(process.env[nome]); return Number.isFinite(n) && n > 0 ? n : defeito }
+const MAX_SESSAO_MS = numeroDeEnv('GEMINI_PROXY_MAX_MS', 60 * 60 * 1000)
+const MAX_SESSOES_GLOBAL = numeroDeEnv('GEMINI_PROXY_MAX_GLOBAL', 30)
+const MAX_SESSOES_POR_IP = numeroDeEnv('GEMINI_PROXY_MAX_POR_IP', 6)
+
+/** IP do cliente: só se confia no X-Forwarded-For quando o pedido vem do nginx local. */
+function ipDoSocket(socket) {
+  const remoto = String(socket.handshake?.address || '')
+  const local = remoto === '127.0.0.1' || remoto === '::1' || remoto === '::ffff:127.0.0.1'
+  const xff = String(socket.handshake?.headers?.['x-forwarded-for'] || '').split(',')[0].trim()
+  return (local && xff) || remoto || '?'
+}
+const ipMascarado = (ip) => String(ip).replace(/^(\d+\.\d+)\.\d+\.\d+$/, '$1.*.*').replace(/^([0-9a-f:]+?:[0-9a-f]*:).*$/i, '$1*')
+
+/** Pode este socket abrir uma sessão paga? (a sessão que ele já tem, se houver, é substituída e não conta.) */
+function verificarLimites(socket) {
+  const ip = ipDoSocket(socket)
+  let global = 0, doIp = 0
+  for (const [sid, ses] of activeSessions) {
+    if (sid === socket.id) continue
+    global++
+    if (ses.ip === ip) doIp++
+  }
+  if (global >= MAX_SESSOES_GLOBAL) return { ok: false, motivo: 'limite_global', ip }
+  if (doIp >= MAX_SESSOES_POR_IP) return { ok: false, motivo: 'limite_por_ip', ip }
+  return { ok: true, ip }
+}
+
+/** Fecha a sessão aos MAX_SESSAO_MS (avisa 1 min antes). A retoma de sessão não renova este relógio. */
+function iniciarLimiteDeDuracao(socket, session) {
+  const aviso = Math.max(0, MAX_SESSAO_MS - 60_000)
+  if (aviso > 0) {
+    const ta = setTimeout(() => {
+      if (activeSessions.get(socket.id) === session) socket.emit('gemini:timeLimit', { restanteMs: MAX_SESSAO_MS - aviso })
+    }, aviso)
+    ta.unref?.()
+  }
+  const t = setTimeout(() => {
+    if (activeSessions.get(socket.id) !== session) return // já terminou (ou foi substituída)
+    console.log(`[GeminiProxy] limite de ${Math.round(MAX_SESSAO_MS / 1000)}s atingido: a fechar a sessão do socket ${socket.id}`)
+    session.clientDisconnected = true // não retomar
+    if (session.ws) { try { session.ws.close() } catch {} }
+    activeSessions.delete(socket.id)
+    socket.emit('gemini:closed', { code: 4000, reason: 'Limite de duração da sessão atingido.' })
+  }, MAX_SESSAO_MS)
+  t.unref?.()
+}
+
 function registerGeminiProxy(io) {
   io.on('connection', (socket) => {
     socket.on('gemini:connect', (data) => {
       const { sessionId, model, type, characterId } = data
+
+      // Limites de gasto: recusa-se ANTES de abrir a sessão Gemini (o custo nasce na abertura).
+      const limites = verificarLimites(socket)
+      if (!limites.ok) {
+        console.warn(`[GeminiProxy] RECUSADO (${limites.motivo}) ip=${ipMascarado(limites.ip)} activas=${activeSessions.size}`)
+        socket.emit('gemini:error', { message: 'O serviço de voz está ocupado. Tenta de novo dentro de alguns minutos.' })
+        return
+      }
 
       // Security: ALL system prompts are resolved server-side. Clients never provide them.
       // - 'supervisor'     → SUPERVISOR_VOICE_PROMPT
@@ -352,7 +420,11 @@ function registerGeminiProxy(io) {
         }
       }
 
-      const modelName = model.startsWith('models/') ? model : `models/${model}`
+      // O modelo é do servidor (lista fixa): o que o cliente envia é ignorado.
+      const modelName = MODELO_FIXO
+      if (model && (String(model).startsWith('models/') ? String(model) : `models/${model}`) !== modelName) {
+        console.warn(`[GeminiProxy] modelo pedido pelo cliente ignorado (${String(model).slice(0, 60)}); a usar ${modelName}`)
+      }
 
       const session = {
         ws: null,
@@ -368,7 +440,9 @@ function registerGeminiProxy(io) {
         clientDisconnected: false,
       }
 
+      session.ip = limites.ip
       activeSessions.set(socket.id, session)
+      iniciarLimiteDeDuracao(socket, session)
       connectToGemini(socket, session)
     })
 
